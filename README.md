@@ -1,6 +1,6 @@
 # video-clips-01 — Video Clips
 
-**Version 0.5.0**
+**Version 0.5.1**
 
 
 An audio-**reactive** video-clip montage drop-in for
@@ -66,4 +66,5 @@ None dedicated. Standard `+`/`-` adjust `speed`.
 
 ## Changelog
 
+- **0.5.1** — No more stall when the effect starts or changes clip. Probing, opening and seeking clip files now happen on worker threads (`clip_loader.py`) instead of the render thread, the next two clips are opened ahead of need, and a clip that has fallen behind the clock carries on from its next frame instead of seeking. Measured at 720p: activation about 21 ms (was about 300 ms), clip changes no longer produce a frame over 40 ms (was 150-200 ms). A file that will not open is tried once, not every frame.
 - **0.5.0** — initial versioned release.

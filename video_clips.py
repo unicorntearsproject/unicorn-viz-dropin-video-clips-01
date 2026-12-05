@@ -25,14 +25,24 @@ Preload / memory
 Clip metadata (fps/size/frame count) is probed once and cached per file; each
 effect instance keeps its own capture + a single GPU texture per active clip, so
 memory stays bounded.
+
+Threads
+-------
+Probing, opening and seeking run on a worker pool (``clip_loader.py``); the
+render thread never opens a file.  The group is probed in the background on
+activation, and the current clip, the next one and the one after it are opened
+ahead of need.  Until a clip is ready the effect draws the other one (or
+nothing for the first few frames of an activation).
 """
 from __future__ import annotations
 
-__version__ = '0.5.0'
+__version__ = '0.5.1'
 
+import importlib.util
 import logging
+from concurrent.futures import Future
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import moderngl
 import numpy as np
@@ -48,21 +58,20 @@ from unicornviz.effects.base import BaseEffect, AudioData
 
 log = logging.getLogger(__name__)
 
+
+def _load_clip_loader():
+    """Load the sibling ``clip_loader.py`` by path (the drop-in directory is
+    hyphenated, so it is not importable as a package)."""
+    spec = importlib.util.spec_from_file_location(
+        'video_clips_01_clip_loader', Path(__file__).resolve().parent / 'clip_loader.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_loader_mod = _load_clip_loader()
+
 _VIDEO_EXTS = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}
-
-# Cache of probed, immutable clip metadata keyed by resolved file path.
-_META_CACHE: dict[str, '_ClipMeta'] = {}
-
-
-class _ClipMeta(NamedTuple):
-    """Immutable, shareable metadata for a single clip file."""
-
-    path: Path
-    name: str
-    fps: float
-    frame_count: int
-    size: tuple[int, int]
-
 
 def scan_groups(video_dir: Path) -> list[list[Path]]:
     """Return playback groups for ``video_dir``.
@@ -95,16 +104,22 @@ def scan_groups(video_dir: Path) -> list[list[Path]]:
 
 
 class _VideoClip:
-    """Per-instance streaming state wrapping shared :class:`_ClipMeta`."""
+    """Per-instance streaming state wrapping a shared ``clip_loader.ClipMeta``."""
 
-    __slots__ = ('meta', 'texture', 'cap', 'last_frame_index', 'loaded')
+    __slots__ = ('meta', 'texture', 'cap', 'last_frame_index', 'loaded',
+                 'opening', 'failed', 'index_offset')
 
-    def __init__(self, meta: _ClipMeta) -> None:
+    def __init__(self, meta: Any) -> None:
         self.meta = meta
         self.texture: moderngl.Texture | None = None
         self.cap = None  # cv2.VideoCapture or None
         self.last_frame_index: int = -1
         self.loaded: bool = False
+        self.opening: Future | None = None    # background open in flight
+        self.failed: bool = False             # the file would not open
+        # Added to the clock-derived frame index so playback carries on from
+        # the frame the worker seeked to, without a second seek here.
+        self.index_offset: int = 0
 
 
 class _StylePreset(NamedTuple):
@@ -253,35 +268,48 @@ class VideoClips(BaseEffect):
         self._treble = 0.0
 
         # Per-activation clip selection + shuffle (independent per instance).
-        self._clips: list[_VideoClip] = self._select_group_clips()
-        n = len(self._clips)
-        self._clip_order: list[int] = list(self.rng.permutation(n)) if n else []
+        # The group is chosen here; probing its files (an open each, 14-95 ms)
+        # happens on a worker and update() installs the result.
+        self._loader = _loader_mod.ClipLoader()
+        self._clips: list[_VideoClip] = []
+        self._clip_order: list[int] = []
         self._order_pos = 0
+        self._probing: Future | None = None
+        chosen = self._select_group()
+        if chosen:
+            self._probing = self._loader.submit(_loader_mod.probe_group, chosen)
 
         # Per-activation transition-style shuffle.
         self._style_order: list[int] = list(self.rng.permutation(len(_STYLE_NAMES)))
         self._style_index = 0
 
-    def _select_group_clips(self) -> list[_VideoClip]:
-        """Pick one directory group at random and build its clip list."""
+    def _select_group(self) -> list[Path]:
+        """Pick one directory group at random; returns its file paths."""
         video_dir = self._video_dir(self.config)
         groups = scan_groups(video_dir)
         if not groups:
             log.warning('VideoClips: no videos found in %s', video_dir)
             return []
         gi = int(self.rng.integers(len(groups)))
-        chosen = groups[gi]
-        clips: list[_VideoClip] = []
-        for path in chosen:
-            try:
-                clips.append(_VideoClip(self._probe_meta(path)))
-            except Exception as exc:
-                log.warning('VideoClips: failed to probe %s: %s', path, exc)
-        log.info(
-            'VideoClips: group %d/%d selected (%d clips) from %s',
-            gi + 1, len(groups), len(clips), video_dir,
-        )
-        return clips
+        log.info('VideoClips: group %d/%d selected (%d files) from %s',
+                 gi + 1, len(groups), len(groups[gi]), video_dir)
+        return groups[gi]
+
+    def _install_probed_group(self) -> None:
+        """Adopt the probed clip list once the worker has it.  Render thread."""
+        fut = self._probing
+        if fut is None or not fut.done():
+            return
+        self._probing = None
+        try:
+            metas = fut.result()
+        except Exception as exc:
+            log.warning('VideoClips: probing the group failed: %s', exc)
+            return
+        self._clips = [_VideoClip(meta) for meta in metas]
+        n = len(self._clips)
+        self._clip_order = list(self.rng.permutation(n)) if n else []
+        self._order_pos = 0
 
     @classmethod
     def _video_dir(cls, cfg: dict) -> Path:
@@ -290,53 +318,40 @@ class VideoClips(BaseEffect):
             return Path(override).expanduser()
         return Path(__file__).resolve().parent / 'videos'
 
-    @classmethod
-    def _probe_meta(cls, path: Path) -> _ClipMeta:
-        """Probe (and cache) immutable clip metadata."""
-        key = str(path.resolve() if path.exists() else path)
-        cached = _META_CACHE.get(key)
-        if cached is not None:
-            return cached
-        if not _CV2:
-            raise RuntimeError('opencv-python-headless is required for VideoClips')
-        cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
-            cap.release()
-            raise RuntimeError(f'failed to open {path}')
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        cap.release()
-        if fps <= 0.0:
-            fps = 30.0
-        if frame_count <= 0:
-            frame_count = max(1, int(fps * 10.0))
-        if width <= 0 or height <= 0:
-            width, height = 1, 1
-        meta = _ClipMeta(path=path, name=path.stem, fps=fps,
-                         frame_count=frame_count, size=(width, height))
-        _META_CACHE[key] = meta
-        return meta
-
     def _order_index(self, offset: int) -> int:
         """Return the clip index at ``offset`` from the current order position."""
         if not self._clip_order:
             return 0
         return self._clip_order[(self._order_pos + offset) % len(self._clip_order)]
 
+    def _clock_index(self, clip: _VideoClip) -> int:
+        """The frame the effect clock points at for *clip*, before its offset."""
+        return int(self.time * clip.meta.fps * max(0.1, self.parameters['speed']))
+
     def _ensure_loaded(self, clip: _VideoClip) -> None:
-        if clip.loaded or not _CV2:
+        """Start opening *clip* in the background, or adopt it once it is open.
+
+        Never blocks: the open and the seek to the current position run on a
+        worker; this only uploads the frame that comes back.
+        """
+        if clip.loaded or clip.failed or not _CV2:
             return
-        cap = cv2.VideoCapture(str(clip.meta.path))
-        if not cap.isOpened():
-            cap.release()
-            log.warning('VideoClips: failed to open %s', clip.meta.path)
+        frame_count = max(1, clip.meta.frame_count)
+        if clip.opening is None:
+            clip.opening = self._loader.open_clip(
+                clip.meta.path, self._clock_index(clip) % frame_count)
             return
-        ok, frame = cap.read()
-        if ok and frame is not None:
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frame = cv2.flip(frame, 0)
+        if not clip.opening.done():
+            return
+        fut, clip.opening = clip.opening, None
+        self._loader.collected(fut)
+        try:
+            cap, frame, frame_index = fut.result()
+        except Exception as exc:
+            clip.failed = True
+            log.warning('VideoClips: %s', exc)
+            return
+        if frame is not None:
             tex = self.ctx.texture((frame.shape[1], frame.shape[0]), 3, frame.tobytes())
         else:
             w, h = clip.meta.size
@@ -345,7 +360,10 @@ class VideoClips(BaseEffect):
         tex.filter = moderngl.LINEAR, moderngl.LINEAR
         clip.texture = tex
         clip.cap = cap
-        clip.last_frame_index = 0
+        clip.last_frame_index = frame_index
+        # The clock moved on while the worker was busy; carry on from the
+        # frame it decoded instead of seeking again on this thread.
+        clip.index_offset = frame_index - self._clock_index(clip)
         clip.loaded = True
 
     def update(self, dt: float, audio: AudioData) -> None:
@@ -354,6 +372,7 @@ class VideoClips(BaseEffect):
         self._mid = audio.mid
         self._treble = audio.treble
 
+        self._install_probed_group()
         if not self._clips:
             return
 
@@ -384,22 +403,30 @@ class VideoClips(BaseEffect):
         else:
             self._mix = phase
 
-        self._ensure_loaded(self._clips[self._order_index(0)])
-        nxt = self._order_index(1)
-        if nxt != self._order_index(0):
-            self._ensure_loaded(self._clips[nxt])
+        # The current clip, the next one, and the one after that: opened
+        # ahead so a clip change finds its file already open and seeked.
+        for offset in range(min(3, len(self._clips))):
+            self._ensure_loaded(self._clips[self._order_index(offset)])
 
     def _clip_frame_texture(self, clip: _VideoClip) -> moderngl.Texture | None:
         self._ensure_loaded(clip)
         if clip.texture is None:
             return None
         frame_count = max(1, clip.meta.frame_count)
-        frame_index = int(
-            self.time * clip.meta.fps * max(0.1, self.parameters['speed'])
-        ) % frame_count
+        frame_index = (self._clock_index(clip) + clip.index_offset) % frame_count
         cap = clip.cap
         if cap is not None and frame_index != clip.last_frame_index:
-            if clip.last_frame_index < 0 or abs(frame_index - clip.last_frame_index) > 3:
+            gap = frame_index - clip.last_frame_index
+            if clip.last_frame_index >= 0 and (gap < 0 or gap > 3) \
+                    and clip.last_frame_index + 1 < frame_count:
+                # The clock ran ahead of this clip (it was opened early and
+                # sat idle, the speed changed, or decoding fell behind).
+                # Seeking to catch up costs 65-390 ms on this thread; a
+                # montage clip has no sound to stay in step with, so carry on
+                # from the next frame instead.
+                clip.index_offset -= gap - 1
+                frame_index = clip.last_frame_index + 1
+            elif clip.last_frame_index < 0:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -420,8 +447,13 @@ class VideoClips(BaseEffect):
         clip_b = self._clips[self._order_index(1)]
         tex_a = self._clip_frame_texture(clip_a)
         tex_b = self._clip_frame_texture(clip_b)
-        if tex_a is None or tex_b is None:
+        if tex_a is None and tex_b is None:
             return
+        # One side still opening (or unreadable): show the other on both.
+        if tex_a is None:
+            tex_a, clip_a = tex_b, clip_b
+        elif tex_b is None:
+            tex_b, clip_b = tex_a, clip_a
         tex_a.use(location=0)
         tex_b.use(location=1)
 
@@ -446,7 +478,9 @@ class VideoClips(BaseEffect):
         self._vao.render(moderngl.TRIANGLE_STRIP)
 
     def destroy(self) -> None:
+        self._loader.close()              # releases captures still being opened
         for clip in self._clips:
+            clip.opening = None
             if clip.cap is not None:
                 clip.cap.release()
                 clip.cap = None
