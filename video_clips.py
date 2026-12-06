@@ -18,7 +18,7 @@ On every activation the effect randomly picks **one group** and plays only that
 group's clips for the run, shuffled (no repeats until the group is exhausted,
 then reshuffled).  A single clip loops only when it is the only clip in the
 chosen group.  The transition styles are freshly shuffled per activation too.
-All randomisation uses ``self.rng`` so runs are independent.
+All randomization uses ``self.rng`` so runs are independent.
 
 Preload / memory
 ----------------
@@ -48,7 +48,7 @@ import logging
 import math
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import moderngl
 import numpy as np
@@ -145,11 +145,6 @@ class _VideoClip:
         # Added to the clock-derived frame index so playback carries on from
         # the frame the worker seeked to, without a second seek here.
         self.index_offset: int = 0
-
-
-class _StylePreset(NamedTuple):
-    name: str
-    mix_shape: str
 
 
 _STYLE_NAMES = [
