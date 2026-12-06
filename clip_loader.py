@@ -7,9 +7,18 @@ about 300 ms on activation and 150-200 ms at every clip change.  This module
 runs them on a small worker pool; the render thread only polls a future and
 uploads the frame that comes back.
 
+Decoding runs here too (audit P2-1): the render thread asks for a clip's next
+frame with ``read_next`` and uploads the result a frame or so later, so a
+decode, a color conversion or a loop restart (a seek back to the first frame,
+up to 78 ms) never lands on the render thread.  Frames come back as RGBA,
+which this GPU uploads 2-3x faster than 3-channel RGB (audit 2026-11-27).
+
 Thread safety: a ``cv2.VideoCapture`` is used by one thread at a time.  The
-worker opens and seeks it, then hands it over through the future; after that
-only the render thread touches it.
+worker opens and seeks it, then hands it over through the future.  After
+that, the render thread owns it and lends it to exactly one ``read_next``
+at a time; it never touches a capture while a read on it is in flight, and a
+capture released while a read is in flight is released when that read ends
+(``release_after``).
 
 Not an effect module: it holds no ``BaseEffect`` subclass, so effect discovery
 loads it and finds nothing.
@@ -84,10 +93,43 @@ def probe_group(paths: list[Path]) -> list[ClipMeta]:
     return metas
 
 
+def to_upload(frame: Any) -> Any:
+    """Convert a decoded BGR frame to the RGBA, bottom-up, contiguous ``uint8``
+    array the effect uploads as-is (no ``tobytes()`` copy)."""
+    return cv2.flip(cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA), 0)
+
+
+def read_next(cap: Any, target: int, count: int) -> tuple[Any, int]:
+    """Advance *cap* by *count* frames and return ``(frame, frame_index)``.
+
+    The first ``count - 1`` frames are only grabbed (decoded, not converted),
+    so a render loop running slower than the clip catches up instead of
+    playing it in slow motion.  At the end of the file the capture is
+    rewound and its first frame returned as index 0: the loop restart.
+    ``frame`` is ready for upload (see ``to_upload``), or ``None`` when even
+    the first frame cannot be read.
+    """
+    ok = True
+    for _ in range(count - 1):
+        if not cap.grab():
+            ok = False
+            break
+    frame = None
+    if ok:
+        ok, frame = cap.read()
+    if not ok or frame is None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ok, frame = cap.read()
+        target = 0
+    if not ok or frame is None:
+        return None, target
+    return to_upload(frame), target
+
+
 def open_at(path: Path, frame_index: int) -> tuple[Any, Any, int]:
     """Open *path*, seek to *frame_index* and decode one frame.
 
-    Returns ``(capture, frame, frame_index)`` where ``frame`` is an RGB,
+    Returns ``(capture, frame, frame_index)`` where ``frame`` is an RGBA,
     bottom-up ``uint8`` array ready for a texture upload, or ``None`` when the
     file opened but gave no picture.  Raises ``RuntimeError`` when the file
     cannot be opened.
@@ -107,20 +149,22 @@ def open_at(path: Path, frame_index: int) -> tuple[Any, Any, int]:
         frame_index = 0
     if not ok or frame is None:
         return cap, None, 0
-    frame = cv2.flip(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), 0)
-    return cap, frame, frame_index
+    return cap, to_upload(frame), frame_index
 
 
 class ClipLoader:
-    """A two-worker pool for one effect instance's file work.
+    """Two small worker pools for one effect instance's file work.
 
-    ``submit`` never blocks.  ``close`` stops accepting work and releases the
-    capture of every ``open_at`` result nobody collected, including ones that
-    finish after the effect is gone.
+    Opens and probes share one two-worker pool; frame reads get their own two
+    workers, so a slow open of an upcoming clip never holds back the
+    pictures on screen.  Nothing here blocks the caller.  ``close`` stops
+    accepting work and releases the capture of every ``open_at`` result
+    nobody collected, including ones that finish after the effect is gone.
     """
 
     def __init__(self) -> None:
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='uv-clip')
+        self._reads = ThreadPoolExecutor(max_workers=2, thread_name_prefix='uv-clip-read')
         self._opens: set[Future] = set()
         self._closed = False
 
@@ -139,6 +183,29 @@ class ClipLoader:
         """The render thread took ownership of this future's capture."""
         self._opens.discard(fut)
 
+    def abandon(self, fut: Future) -> None:
+        """Nobody will collect this open: release its capture when it ends."""
+        self._opens.discard(fut)
+        fut.add_done_callback(_release_capture)
+
+    def read_frame(self, cap: Any, target: int, count: int,
+                   reader: Callable[[Any, int, int], tuple[Any, int]] = read_next) -> Future:
+        """Read a clip's next frame on a read worker (see ``read_next``)."""
+        return self._reads.submit(reader, cap, target, count)
+
+    def release(self, cap: Any, after: Future | None = None) -> None:
+        """Release *cap* off the caller's thread.
+
+        With *after*, the capture is still lent to that read: it is released
+        once the read finishes (or is cancelled), on whichever thread ends it.
+        """
+        if after is not None:
+            after.add_done_callback(lambda _fut: _release(cap))
+        elif self._closed:
+            _release(cap)
+        else:
+            self._reads.submit(_release, cap)
+
     def close(self) -> None:
         """Shut down; release captures that were opened but never collected."""
         if self._closed:
@@ -148,6 +215,14 @@ class ClipLoader:
             fut.add_done_callback(_release_capture)
         self._opens.clear()
         self._pool.shutdown(wait=False, cancel_futures=True)
+        self._reads.shutdown(wait=False, cancel_futures=True)
+
+
+def _release(cap: Any) -> None:
+    try:
+        cap.release()
+    except Exception as exc:                       # noqa: BLE001 - teardown path
+        log.debug('VideoClips: releasing a capture failed: %s', exc)
 
 
 def _release_capture(fut: Future) -> None:

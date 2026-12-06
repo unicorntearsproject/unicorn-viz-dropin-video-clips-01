@@ -22,24 +22,30 @@ All randomisation uses ``self.rng`` so runs are independent.
 
 Preload / memory
 ----------------
-Clip metadata (fps/size/frame count) is probed once and cached per file; each
-effect instance keeps its own capture + a single GPU texture per active clip, so
-memory stays bounded.
+Clip metadata (fps/size/frame count) is probed once and cached per file.  Each
+effect instance keeps a capture and one RGBA texture open for the current
+clip, the next one and the one after it, and closes a clip as soon as it
+leaves that window, so at most three are open however large the group is (a
+capture costs about 66 MB and 31 decoder threads).
 
 Threads
 -------
-Probing, opening and seeking run on a worker pool (``clip_loader.py``); the
-render thread never opens a file.  The group is probed in the background on
-activation, and the current clip, the next one and the one after it are opened
-ahead of need.  Until a clip is ready the effect draws the other one (or
-nothing for the first few frames of an activation).
+Probing, opening, seeking and decoding run on worker pools
+(``clip_loader.py``); the render thread never opens, seeks or decodes a file.
+The group is probed in the background on activation, and the current clip, the
+next one and the one after it are opened ahead of need.  Each frame the render
+thread uploads the frame a worker decoded and asks for the next one; when a
+clip reaches its end the worker rewinds it while the last frame stays on
+screen.  Until a clip is ready the effect draws the other one (or nothing for
+the first few frames of an activation).
 """
 from __future__ import annotations
 
-__version__ = '0.5.1'
+__version__ = '0.5.2'
 
 import importlib.util
 import logging
+import math
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -59,19 +65,37 @@ from unicornviz.effects.base import BaseEffect, AudioData
 log = logging.getLogger(__name__)
 
 
-def _load_clip_loader():
-    """Load the sibling ``clip_loader.py`` by path (the drop-in directory is
+def _load_sibling(stem: str):
+    """Load the sibling ``<stem>.py`` by path (the drop-in directory is
     hyphenated, so it is not importable as a package)."""
     spec = importlib.util.spec_from_file_location(
-        'video_clips_01_clip_loader', Path(__file__).resolve().parent / 'clip_loader.py')
+        f'video_clips_01_{stem}', Path(__file__).resolve().parent / f'{stem}.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-_loader_mod = _load_clip_loader()
+_loader_mod = _load_sibling('clip_loader')
+_shaders = _load_sibling('clip_shaders')
 
 _VIDEO_EXTS = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}
+# Clips kept open: the current one, the next, and the one after it.
+_OPEN_AHEAD = 3
+# A clip this many frames or fewer behind the clock catches up by skipping
+# frames on the worker (a 60 fps clip at a 15 fps render rate); further
+# behind, it carries on from its next frame instead of seeking.
+_MAX_CATCH_UP = 4
+# The two Ken-Burns motions (pan offset; zoom rate in rad/s at look 0 and its
+# change per unit of look; zoom phase offset).  A clip keeps its motion for
+# its whole time on screen: slot B's when it fades in, still when it becomes
+# slot A (audit 2026-11-27, P2-3: it used to take slot A's, a jump of up to
+# 72 px at every clip change).
+_MOTION_DRIFT = (0.1, 1.4)
+_MOTION_ZOOM_RATE = ((0.21, 0.03), (0.17, 0.02))
+_MOTION_ZOOM_OFFSET = (0.0, math.pi / 2.0)    # sin and cos, as before
+# Seconds for the style look (vignette strength, palette and zoom rates) to
+# settle on a new transition style, instead of stepping on the change frame.
+_LOOK_EASE_S = 1.0
 
 def scan_groups(video_dir: Path) -> list[list[Path]]:
     """Return playback groups for ``video_dir``.
@@ -107,7 +131,7 @@ class _VideoClip:
     """Per-instance streaming state wrapping a shared ``clip_loader.ClipMeta``."""
 
     __slots__ = ('meta', 'texture', 'cap', 'last_frame_index', 'loaded',
-                 'opening', 'failed', 'index_offset')
+                 'opening', 'failed', 'index_offset', 'reading')
 
     def __init__(self, meta: Any) -> None:
         self.meta = meta
@@ -116,6 +140,7 @@ class _VideoClip:
         self.last_frame_index: int = -1
         self.loaded: bool = False
         self.opening: Future | None = None    # background open in flight
+        self.reading: Future | None = None    # background frame read in flight
         self.failed: bool = False             # the file would not open
         # Added to the clock-derived frame index so playback carries on from
         # the frame the worker seeked to, without a second seek here.
@@ -131,115 +156,6 @@ _STYLE_NAMES = [
     'soft', 'pulse', 'drift', 'flash', 'cinema',
     'halo', 'split', 'glow', 'dream', 'nervous',
 ]
-
-
-_VERT = """
-#version 330
-in vec2 in_vert;
-out vec2 v_uv;
-void main() {
-    v_uv = in_vert * 0.5 + 0.5;
-    gl_Position = vec4(in_vert, 0.0, 1.0);
-}
-"""
-
-_FRAG = """
-#version 330
-uniform sampler2D texA;
-uniform sampler2D texB;
-uniform vec2 texASize;
-uniform vec2 texBSize;
-uniform vec2 iResolution;
-uniform float iTime;
-uniform float iBass;
-uniform float iMid;
-uniform float iTreble;
-uniform float iMix;
-uniform int iStyle;
-uniform float iZoom;
-in vec2 v_uv;
-out vec4 fragColor;
-
-vec3 palette(float t) {
-    vec3 a = vec3(0.5);
-    vec3 b = vec3(0.5);
-    vec3 c = vec3(1.0);
-    vec3 d = vec3(0.18, 0.10, 0.24);
-    return a + b * cos(6.28318 * (c * t + d));
-}
-
-vec2 coverUV(vec2 uv, vec2 texSize, vec2 outSize) {
-    float inAspect  = texSize.x / max(texSize.y, 1.0);
-    float outAspect = outSize.x / max(outSize.y, 1.0);
-    vec2 st = uv;
-    if (inAspect > outAspect) {
-        float s = outAspect / inAspect;
-        st.x = (uv.x - 0.5) * s + 0.5;
-    } else {
-        float s = inAspect / outAspect;
-        st.y = (uv.y - 0.5) * s + 0.5;
-    }
-    return st;
-}
-
-vec3 sampleSlide(sampler2D tex, vec2 uv, vec2 texSize, vec2 outSize,
-                 float t, float drift, float zoom) {
-    vec2 cuv = coverUV(uv, texSize, outSize);
-    cuv = (cuv - 0.5) / zoom + 0.5;
-    cuv += vec2(sin(t * 0.23 + drift), cos(t * 0.19 + drift)) * 0.03;
-    return texture(tex, clamp(cuv, 0.0, 1.0)).rgb;
-}
-
-float styleBlend(float mixValue, vec2 uv, float noiseSeed) {
-    if (iStyle == 0) {
-        return smoothstep(0.0, 1.0, mixValue);
-    } else if (iStyle == 1) {
-        return smoothstep(0.08, 0.92, mixValue + sin(uv.y * 10.0) * 0.04);
-    } else if (iStyle == 2) {
-        return clamp(mixValue, 0.0, 1.0);
-    } else if (iStyle == 3) {
-        return step(0.5, mixValue);
-    } else if (iStyle == 4) {
-        return smoothstep(0.0, 1.0, mixValue * mixValue);
-    } else if (iStyle == 5) {
-        return smoothstep(0.12, 0.88, mixValue + 0.06 * sin(uv.x * 18.0));
-    } else if (iStyle == 6) {
-        return smoothstep(0.0, 1.0, mixValue + (noiseSeed - 0.5) * 0.06);
-    } else if (iStyle == 7) {
-        return smoothstep(0.0, 1.0, mixValue + 0.08 * sin(uv.x * 6.0 + uv.y * 4.0));
-    } else if (iStyle == 8) {
-        return smoothstep(0.0, 1.0, mixValue * 0.85 + 0.08 * sin(uv.y * 8.0));
-    }
-    return smoothstep(0.0, 1.0, mixValue + (noiseSeed - 0.5) * 0.12);
-}
-
-void main() {
-    vec2 uv = v_uv;
-    uv = (uv - 0.5) / max(iZoom, 0.01) + 0.5;
-    float t = iTime;
-    float stylePhase = float(iStyle) / 10.0;
-
-    float zoomA = 1.0 + 0.04 * sin(t * (0.21 + stylePhase * 0.03)) + iBass * 0.04;
-    float zoomB = 1.0 + 0.04 * cos(t * (0.17 + stylePhase * 0.02)) + iTreble * 0.04;
-
-    vec3 a = sampleSlide(texA, uv, texASize, iResolution, t, 0.1, zoomA);
-    vec3 b = sampleSlide(texB, uv, texBSize, iResolution, t, 1.4, zoomB);
-
-    float wipe  = smoothstep(0.0, 1.0, iMix);
-    float noise = fract(sin(dot(uv * 200.0, vec2(12.9898, 78.233))) * 43758.5453);
-    float blend = styleBlend(wipe, uv, noise);
-
-    vec3 col = mix(a, b, blend);
-    col = mix(col, col * palette(t * (0.05 + stylePhase * 0.03) + uv.y * 0.25),
-              0.06 + iMid * 0.07);
-
-    vec2 p   = uv * 2.0 - 1.0;
-    float vig = 1.0 - dot(p, p) * (0.16 + stylePhase * 0.08);
-    col *= vig;
-
-    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-}
-"""
 
 
 class VideoClips(BaseEffect):
@@ -258,7 +174,7 @@ class VideoClips(BaseEffect):
         }
         self.scale_when_framed = bool(self.config.get('scale_when_framed', True))
 
-        self._prog = self._make_program(_VERT, _FRAG)
+        self._prog = self._make_program(_shaders.VERT, _shaders.FRAG)
         self._vao, self._vbo = self._fullscreen_quad(self._prog)
 
         self._timer = 0.0
@@ -282,6 +198,25 @@ class VideoClips(BaseEffect):
         # Per-activation transition-style shuffle.
         self._style_order: list[int] = list(self.rng.permutation(len(_STYLE_NAMES)))
         self._style_index = 0
+
+        # Motion state, integrated per frame so neither a clip change nor a
+        # style change can step it.  Started where the old clock-derived
+        # formulas would have been at this (randomized) time.
+        self._look = self._style_order[0] / 10.0
+        self._motion_slot_a = 0      # which motion slot A's clip has
+        self._zoom_phase = [
+            self.time * (rate + self._look * per_look) + offset
+            for (rate, per_look), offset in zip(_MOTION_ZOOM_RATE, _MOTION_ZOOM_OFFSET)]
+        self._palette_phase = self.time * (0.05 + self._look * 0.03)
+
+    def _advance_motion(self, dt: float) -> None:
+        """Ease the style look toward the current style and integrate the
+        zoom and palette phases at the rates it implies."""
+        target = self._style_order[self._style_index] / 10.0
+        self._look += (target - self._look) * min(1.0, dt / _LOOK_EASE_S)
+        for k, (rate, per_look) in enumerate(_MOTION_ZOOM_RATE):
+            self._zoom_phase[k] += dt * (rate + self._look * per_look)
+        self._palette_phase += dt * (0.05 + self._look * 0.03)
 
     def _select_group(self) -> list[Path]:
         """Pick one directory group at random; returns its file paths."""
@@ -352,11 +287,10 @@ class VideoClips(BaseEffect):
             log.warning('VideoClips: %s', exc)
             return
         if frame is not None:
-            tex = self.ctx.texture((frame.shape[1], frame.shape[0]), 3, frame.tobytes())
+            tex = self.ctx.texture((frame.shape[1], frame.shape[0]), 4, frame)
         else:
             w, h = clip.meta.size
-            blank = np.zeros((h, w, 3), dtype=np.uint8)
-            tex = self.ctx.texture((w, h), 3, blank.tobytes())
+            tex = self.ctx.texture((w, h), 4, np.zeros((h, w, 4), dtype=np.uint8))
         tex.filter = moderngl.LINEAR, moderngl.LINEAR
         clip.texture = tex
         clip.cap = cap
@@ -371,6 +305,7 @@ class VideoClips(BaseEffect):
         self._bass = audio.bass
         self._mid = audio.mid
         self._treble = audio.treble
+        self._advance_motion(dt)
 
         self._install_probed_group()
         if not self._clips:
@@ -385,6 +320,8 @@ class VideoClips(BaseEffect):
         if phase >= 1.0:
             self._timer = 0.0
             self._mix = 0.0
+            # Slot B's clip becomes slot A's and keeps its own motion.
+            self._motion_slot_a ^= 1
             # Advance to the next clip in the shuffled order; reshuffle on wrap.
             self._order_pos += 1
             if self._order_pos >= len(self._clip_order):
@@ -400,44 +337,89 @@ class VideoClips(BaseEffect):
             if self._style_index >= len(self._style_order):
                 self._style_index = 0
                 self._style_order = list(self.rng.permutation(len(_STYLE_NAMES)))
+            self._close_clips_outside_window()
         else:
             self._mix = phase
 
         # The current clip, the next one, and the one after that: opened
         # ahead so a clip change finds its file already open and seeked.
-        for offset in range(min(3, len(self._clips))):
+        for offset in range(min(_OPEN_AHEAD, len(self._clips))):
             self._ensure_loaded(self._clips[self._order_index(offset)])
+
+    def _close_clips_outside_window(self) -> None:
+        """Close every clip that is not current, next or the one after.
+
+        Each open capture holds about 66 MB and 31 decoder threads; keeping
+        every visited clip open grew to 3.2 GB and 1,860 threads on a 60-clip
+        group (audit 2026-11-27, P2-2).  The capture is released on a worker,
+        or when its in-flight read ends.
+        """
+        keep = {self._order_index(o) for o in range(min(_OPEN_AHEAD, len(self._clips)))}
+        for i, clip in enumerate(self._clips):
+            if i not in keep:
+                self._unload(clip)
+
+    def _unload(self, clip: _VideoClip) -> None:
+        """Drop *clip*'s capture, texture and in-flight work.  Render thread."""
+        if clip.opening is not None:
+            self._loader.abandon(clip.opening)
+            clip.opening = None
+        if clip.cap is not None:
+            self._loader.release(clip.cap, after=clip.reading)
+            clip.cap = None
+        clip.reading = None
+        if clip.texture is not None:
+            clip.texture.release()
+            clip.texture = None
+        clip.loaded = False
+        clip.last_frame_index = -1
+        clip.index_offset = 0
+
+    def _collect_read(self, clip: _VideoClip) -> None:
+        """Upload the frame a worker finished decoding for *clip*, if any."""
+        fut = clip.reading
+        if fut is None or not fut.done():
+            return
+        clip.reading = None
+        try:
+            frame, frame_index = fut.result()
+        except Exception as exc:
+            # Keep the last frame on screen; stop reading this clip.
+            log.warning('VideoClips: reading %s failed: %s', clip.meta.name, exc)
+            frame, frame_index = None, clip.last_frame_index
+        if frame is None:
+            # Not even the first frame reads back: hold the last picture
+            # rather than asking again every frame.
+            self._loader.release(clip.cap)
+            clip.cap = None
+            return
+        clip.texture.write(frame)
+        clip.last_frame_index = frame_index
+
+    def _request_next_frame(self, clip: _VideoClip) -> None:
+        """Ask a worker for the frame the clock points at, if it moved on."""
+        frame_count = max(1, clip.meta.frame_count)
+        want = (self._clock_index(clip) + clip.index_offset) % frame_count
+        last = clip.last_frame_index
+        if want == last:
+            return
+        gap = want - last
+        if gap < 0 or gap > _MAX_CATCH_UP:
+            # The clock ran ahead of this clip (it was opened early and sat
+            # idle, the speed changed, or decoding fell behind), or the
+            # clock wrapped: a montage clip has no sound to stay in step
+            # with, so carry on from the next frame instead of seeking.
+            clip.index_offset -= gap - 1
+            gap = 1
+        clip.reading = self._loader.read_frame(clip.cap, (last + gap) % frame_count, gap)
 
     def _clip_frame_texture(self, clip: _VideoClip) -> moderngl.Texture | None:
         self._ensure_loaded(clip)
         if clip.texture is None:
             return None
-        frame_count = max(1, clip.meta.frame_count)
-        frame_index = (self._clock_index(clip) + clip.index_offset) % frame_count
-        cap = clip.cap
-        if cap is not None and frame_index != clip.last_frame_index:
-            gap = frame_index - clip.last_frame_index
-            if clip.last_frame_index >= 0 and (gap < 0 or gap > 3) \
-                    and clip.last_frame_index + 1 < frame_count:
-                # The clock ran ahead of this clip (it was opened early and
-                # sat idle, the speed changed, or decoding fell behind).
-                # Seeking to catch up costs 65-390 ms on this thread; a
-                # montage clip has no sound to stay in step with, so carry on
-                # from the next frame instead.
-                clip.index_offset -= gap - 1
-                frame_index = clip.last_frame_index + 1
-            elif clip.last_frame_index < 0:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ok, frame = cap.read()
-                frame_index = 0
-            if ok and frame is not None:
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frame = cv2.flip(frame, 0)
-                clip.texture.write(frame.tobytes())
-                clip.last_frame_index = frame_index
+        self._collect_read(clip)
+        if clip.cap is not None and clip.reading is None:
+            self._request_next_frame(clip)
         return clip.texture
 
     def render(self) -> None:
@@ -469,26 +451,27 @@ class VideoClips(BaseEffect):
         set_uniform('texBSize', tuple(float(v) for v in clip_b.meta.size))
         set_uniform('iResolution', (float(self.width), float(self.height)))
         set_uniform('iTime', self.time)
-        set_uniform('iBass', self._bass)
         set_uniform('iMid', self._mid)
-        set_uniform('iTreble', self._treble)
         set_uniform('iMix', self._mix)
         set_uniform('iStyle', int(self._style_order[self._style_index]))
         set_uniform('iZoom', float(self.parameters['zoom']))
+        # Motion 0 zooms with the bass, motion 1 with the treble.
+        ma = self._motion_slot_a
+        mb = 1 - ma
+        audio_zoom = (self._bass, self._treble)
+        set_uniform('iDriftA', _MOTION_DRIFT[ma])
+        set_uniform('iDriftB', _MOTION_DRIFT[mb])
+        set_uniform('iZoomA', 1.0 + 0.04 * math.sin(self._zoom_phase[ma]) + audio_zoom[ma] * 0.04)
+        set_uniform('iZoomB', 1.0 + 0.04 * math.sin(self._zoom_phase[mb]) + audio_zoom[mb] * 0.04)
+        set_uniform('iPalettePhase', self._palette_phase)
+        set_uniform('iLook', self._look)
         self._vao.render(moderngl.TRIANGLE_STRIP)
 
     def destroy(self) -> None:
         self._loader.close()              # releases captures still being opened
         for clip in self._clips:
             clip.opening = None
-            if clip.cap is not None:
-                clip.cap.release()
-                clip.cap = None
-            if clip.texture is not None:
-                clip.texture.release()
-                clip.texture = None
-            clip.loaded = False
-            clip.last_frame_index = -1
+            self._unload(clip)            # a capture mid-read goes when the read ends
         self._vao.release()
         self._vbo.release()
         self._prog.release()
