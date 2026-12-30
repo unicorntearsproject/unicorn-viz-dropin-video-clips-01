@@ -4,7 +4,7 @@
 
 
 An audio-**reactive** video-clip montage drop-in for
-[unicorn-viz](https://github.com/iDoMeteor/unicorn-viz). Formerly "Video
+[unicorn-viz](https://github.com/unicorntearsproject/unicorn-viz). Formerly "Video
 Showcase".
 
 ## Description
